@@ -68,15 +68,40 @@ bool svcDisplayInit() {
     if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
         return false;
     }
-
+    
     display.clearDisplay();
     display.setTextColor(SSD1306_WHITE);
+    
+    // Display title
     display.setFont(&FreeSerif9pt7b);
-    // display.setTextSize(1);
-    display.setCursor(10, 35);
-    display.println("svcDisplayInit");
+    int16_t x1, y1;
+    uint16_t w, h;
+    const char* title = "PrayerDisplayer";
+    display.getTextBounds(title, 0, 0, &x1, &y1, &w, &h);
+    display.setCursor((SCREEN_WIDTH - w) / 2, 20);
+    display.println(title);
+      // Get and display device ID (bytes in reverse order)
+    uint64_t chipId = ESP.getEfuseMac();
+    uint32_t id = (uint32_t)chipId;
+    // Swap the byte order to get a different representation
+    uint32_t swappedId = ((id & 0xFF) << 24) | 
+                        ((id & 0xFF00) << 8) |
+                        ((id & 0xFF0000) >> 8) |
+                        ((id & 0xFF000000) >> 24);
+    char idStr[9]; // 8 characters + null terminator
+    snprintf(idStr, sizeof(idStr), "%08X", swappedId);
+    
+    display.setFont(NULL); // Use default font for device ID
+    display.setTextSize(1);
+    display.getTextBounds(idStr, 0, 0, &x1, &y1, &w, &h);
+    display.setCursor((SCREEN_WIDTH - w) / 2, 40);
+    display.println(idStr);
+    
     display.display();
-
+    
+    // Short delay to make sure the ID is visible
+    delay(2000);
+    
     return true;
 }
 
@@ -85,6 +110,7 @@ void svcDisplayNextPrayer(Prayer nextPrayer) {
 
     // Display the header
     display.setTextSize(1);
+    display.setFont(&FreeSerif9pt7b);
     int16_t x1, y1;
     uint16_t w, h;
     display.getTextBounds("Next Prayer:", 0, 0, &x1, &y1, &w, &h);
