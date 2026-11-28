@@ -91,6 +91,7 @@ static bool isNextDayPrayer = false;
 _Noreturn void modPrayerTaskProcess(void *pvParameters) {
     auto *modPrayerParams = (modPrayerParams_t *) pvParameters;
     prayerQueue = modPrayerParams->prayersQueue;
+    prayerSemaphore = modPrayerParams->prayerSemaphore;
 
     modPrayerRegisterCommands();
 
@@ -99,6 +100,8 @@ _Noreturn void modPrayerTaskProcess(void *pvParameters) {
         if (xQueueReceive(prayerQueue, &prayerTimings, (TickType_t) 5)) {
             if (strcmp(prayerTimings.date.c_str(), "0/0/0") == 0) {
                 Serial.println("Finished receiving prayer timings");
+                isNextDayPrayer = false;
+                svcDisplayNextPrayer(prayerTimings.fajr);
                 xSemaphoreGive(prayerSemaphore);
                 continue;
             }

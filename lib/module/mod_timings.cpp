@@ -70,7 +70,8 @@ static const PrayerTimings nullPrayerTimings = {
 =============================================================================*/
 
 static bool deviceConnected = false;
-static PrayerTimings timings[MAX_DAYS] = {nullPrayerTimings};
+static PrayerTimings timings[MAX_DAYS];
+static bool receivedDays[MAX_DAYS];
 static bool finishedReceiving = false;
 static modBTEParams_t *modBTEParams;
 static QueueHandle_t timingsQueue;
@@ -100,10 +101,7 @@ class OperationCallbacks : public BLECharacteristicCallbacks {
         uint8_t header = rxValue[0];
         if (header == NUMBER_OF_DAYS_HEADER) {
             finishedReceiving = false;
-            int numberOfDays = rxValue[1];
-            if (numberOfDays != MAX_DAYS) {
-                timings[MAX_DAYS - 1] = nullPrayerTimings;
-            }
+            memset(receivedDays, 0, sizeof(receivedDays));
         } else if (header == PRAYER_TIMINGS_HEADER) {
             /*
             Packet representation:
@@ -124,6 +122,9 @@ class OperationCallbacks : public BLECharacteristicCallbacks {
             [14] - Isha Minute
             */
             uint8_t day = rxValue[1] - 1;
+            if (day >= MAX_DAYS) {
+                return;
+            }
             timings[day].date =
                     String(rxValue[1]) + "/" + String(rxValue[2]) + "/" + String(rxValue[3]) + String(rxValue[4]);
             timings[day].fajr.hour = rxValue[5];
@@ -141,6 +142,7 @@ class OperationCallbacks : public BLECharacteristicCallbacks {
             timings[day].isha.hour = rxValue[13];
             timings[day].isha.minute = rxValue[14];
             timings[day].isha.name = ISHA;
+            receivedDays[day] = true;
         } else if (header == END_OF_TIMINGS_HEADER) {
             finishedReceiving = true;
         } else if (header == CURRENT_TIME_HEADER) {
@@ -197,18 +199,11 @@ _Noreturn void modBTETaskProcess(void *pvParameters) {
 
     while (true) {
         if (finishedReceiving) {
-            int remainingDays = MAX_DAYS - currentDay;
-            for (int i = -1; i < remainingDays; i++) {
-                if (timings[currentDay + i].date == "0/0/0") {
-                    break;
-                }
-                xQueueSend(timingsQueue, (void *) &timings[currentDay + i], (TickType_t) 5);
-                Serial.printf("Sending %s\n", timings[currentDay + i].date.c_str());
+            for (int day = currentDay - 1; day >= 0 && day < MAX_DAYS && receivedDays[day]; day++) {
+                xQueueSend(timingsQueue, &timings[day], (TickType_t) 5);
+                Serial.printf("Sending %s\n", timings[day].date.c_str());
             }
-            // Send a null prayer timings to indicate that the timings of the month have been sent
-            if (timings[MAX_DAYS - 1].date == "0/0/0") {
-                xQueueSend(timingsQueue, (void *) &nullPrayerTimings, (TickType_t) 5);
-            }
+            xQueueSend(timingsQueue, &nullPrayerTimings, portMAX_DELAY);
 
             finishedReceiving = false;
             xSemaphoreTake(prayerSemaphore, portMAX_DELAY);

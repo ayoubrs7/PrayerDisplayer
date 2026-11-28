@@ -121,6 +121,19 @@ bool svcDisplayInit() {
 void svcDisplayNextPrayer(Prayer nextPrayer) {
     display.clearDisplay(); // Clear the display before drawing new content
 
+    if (nextPrayer.name == NONE) {
+        display.setFont(nullptr);
+        display.setTextSize(1);
+        display.setCursor(10, 20);
+        display.println("No upcoming prayer");
+        display.setCursor(7, 32);
+        display.println("Update prayer times");
+        display.setCursor(10, 44);
+        display.println("in the Prayer App.");
+        display.display();
+        return;
+    }
+
     // Display the header
     display.setTextSize(1);
     display.setFont(&FreeSerif9pt7b);
