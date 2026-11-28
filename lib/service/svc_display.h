@@ -53,6 +53,7 @@
 /// \brief Initialize the display
 /// \return true if the display was initialized successfully, false otherwise
 bool svcDisplayInit();
+void svcDisplayClockRequired();
 
 /// \brief Display the prayer timings on the screen
 /// \param nextPrayer The prayer timings to be displayed

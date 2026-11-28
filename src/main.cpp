@@ -53,14 +53,6 @@ static TaskHandle_t modCliTaskHandle = nullptr;
 static TaskHandle_t modBTETaskHandle = nullptr;
 static TaskHandle_t modPrayerTaskHandle = nullptr;
 
-// Task Parameters
-static modBTEParams_t modBTEParams;
-static modPrayerParams_t modPrayerParams;
-
-static QueueHandle_t timingsQueue;
-
-static SemaphoreHandle_t prayerSemaphore;
-
 /*=============================================================================
                                 Private Constants
 =============================================================================*/
@@ -69,7 +61,7 @@ static const TaskParameters_t modBTETaskParams = {
     modBTETaskProcess,
     "modTimingsTask",
     8192,
-    (void *) &modBTEParams,
+    nullptr,
     5
 };
 
@@ -77,7 +69,7 @@ static const TaskParameters_t modPrayerTaskParams = {
     modPrayerTaskProcess,
     "modPrayerTask",
     8192,
-    (void *) &modPrayerParams,
+    nullptr,
     5
 };
 
@@ -97,10 +89,6 @@ static const TaskParameters_t modCliParameters = {
 void setup() {
     Serial.begin(115200);
 
-    prayerSemaphore = xSemaphoreCreateBinary();
-
-    timingsQueue = xQueueCreate(MAX_DAYS, sizeof(PrayerTimings));
-
     bool status = modCli0Init();
     appMainRegisterCommands();
     mainCreateTask(&modCliParameters, &modCliTaskHandle);
@@ -109,13 +97,12 @@ void setup() {
     status = svcDisplayInit();
     Serial.printf("[%s] Display service \n", status ? "O" : "X");
 
-    modBTEParams.timingsQueue = timingsQueue;
-    modBTEParams.prayerSemaphore = prayerSemaphore;
+    status = modTimingsInit();
+    Serial.printf("[%s] Prayer schedule storage \n", status ? "O" : "X");
+
     status = mainCreateTask(&modBTETaskParams, &modBTETaskHandle);
     Serial.printf("[%s] BTE module \n", status ? "O" : "X");
 
-    modPrayerParams.prayersQueue = timingsQueue;
-    modPrayerParams.prayerSemaphore = prayerSemaphore;
     status = mainCreateTask(&modPrayerTaskParams, &modPrayerTaskHandle);
     Serial.printf("[%s] Prayer module \n", status ? "O" : "X");
 }

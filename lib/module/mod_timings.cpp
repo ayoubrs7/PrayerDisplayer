@@ -1,218 +1,281 @@
-/*===========================================================================*/
-/// \file mod_timings.cpp
-///
-/// \brief
-///    Module for handling Bluetooth communication to the device
-///
-/// \details
-///    Handle the connection and the data transfer between the device and the mobile application
-///
-/// \author
-///    Ayoub Q.
-///
-/*===========================================================================*/
-
-/*=============================================================================
-                                     Includes
-=============================================================================*/
-
-#include <mod_timings.h>
+/// Receives BLE prayer schedules and saves complete transfers to flash.
+#include "mod_timings.h"
 #include <BLEDevice.h>
+#include <Preferences.h>
+#include <sys/time.h>
 
-/*=============================================================================
-                                     Defines
-=============================================================================*/
-
-#define SERVICE_UUID "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
-#define CHARACTERISTIC_UUID "beb5483e-36e1-4688-b7f5-ea07361b26a8"
-
-/* Check if Bluetooth configurations are enabled in the SDK */
 #if !defined(CONFIG_BT_ENABLED) || !defined(CONFIG_BLUEDROID_ENABLED)
-#error Bluetooth is not enabled! Please run `make menuconfig` to and enable it
+#error Bluetooth is not enabled
 #endif
 
-#define NUMBER_OF_DAYS_HEADER 0x69
-#define PRAYER_TIMINGS_HEADER 0x42
-#define END_OF_TIMINGS_HEADER 0x88
-#define CURRENT_TIME_HEADER 0x20
+static constexpr char SERVICE_UUID[] = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
+static constexpr char CHARACTERISTIC_UUID[] = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
+static constexpr char SCHEDULE_KEY[] = "schedule-v1";
 
-/*=============================================================================
-                                     Macros
-=============================================================================*/
-
-/*=============================================================================
-                                 Type definitions
-=============================================================================*/
-
-/*=============================================================================
-                                    Structures
-=============================================================================*/
-
-/*=============================================================================
-                            Private Function Prototypes
-=============================================================================*/
-
-/*=============================================================================
-                                Private Constants
-=============================================================================*/
-
-static const PrayerTimings nullPrayerTimings = {
-    {0, 0, NONE},
-    {0, 0, NONE},
-    {0, 0, NONE},
-    {0, 0, NONE},
-    {0, 0, NONE},
-    "0/0/0"
+enum Packet : uint8_t {
+    LEGACY_CLOCK = 0x20,
+    LEGACY_DAY = 0x42,
+    LEGACY_BEGIN = 0x69,
+    LEGACY_COMMIT = 0x88,
+    SCHEDULE_BEGIN = 0x70,
+    SCHEDULE_DAY = 0x71,
+    SCHEDULE_COMMIT = 0x72,
+    CLOCK_SYNC = 0x73,
 };
 
-/*=============================================================================
-                                Private Variables
-=============================================================================*/
+enum TransferStatus : uint8_t { IDLE, RECEIVING, SAVED, REJECTED, STORAGE_ERROR, CLOCK_REQUIRED };
 
-static bool deviceConnected = false;
-static PrayerTimings timings[MAX_DAYS];
-static bool receivedDays[MAX_DAYS];
-static bool finishedReceiving = false;
-static modBTEParams_t *modBTEParams;
-static QueueHandle_t timingsQueue;
-static uint8_t currentDay = 0;
-static SemaphoreHandle_t prayerSemaphore;
+static SemaphoreHandle_t scheduleMutex;
+static Preferences preferences;
+static bool storageReady;
+static PrayerSchedule activeSchedule;
+static PrayerSchedule incomingSchedule;
+static uint16_t daysReceived;
+static TransferStatus transferStatus;
+static bool legacyTransfer;
+static uint32_t legacyClock;
+static uint32_t legacyClockMillis;
 
-/*=============================================================================
-                                Class Definitions
-=============================================================================*/
+static uint16_t readU16(const uint8_t *bytes) {
+    return bytes[0] | (uint16_t(bytes[1]) << 8);
+}
+
+static uint32_t readU32(const uint8_t *bytes) {
+    return readU16(bytes) | (uint32_t(readU16(bytes + 2)) << 16);
+}
+
+bool modTimingsInit() {
+    scheduleMutex = xSemaphoreCreateMutex();
+    storageReady = scheduleMutex && preferences.begin("prayer", false);
+    if (!storageReady) {
+        return false;
+    }
+
+    const size_t size = preferences.getBytesLength(SCHEDULE_KEY);
+    if (size == 0) {
+        return true;
+    }
+    if (size < offsetof(PrayerSchedule, days) || size > sizeof(activeSchedule) ||
+        preferences.getBytes(SCHEDULE_KEY, &activeSchedule, size) != size ||
+        activeSchedule.firstDay == 0 || activeSchedule.dayCount == 0 ||
+        activeSchedule.dayCount > MAX_SCHEDULE_DAYS || activeSchedule.storedSize() != size) {
+        activeSchedule.dayCount = 0;
+        return false;
+    }
+    return true;
+}
+
+static bool clockNeedsSync(int64_t now) {
+    // Legacy transfers carry up to 31 days and use a local clock.
+    return activeSchedule.dayCount > 31 && now < MIN_CLOCK_SECONDS;
+}
+
+PrayerStatus modTimingsGetNextPrayer(Prayer &nextPrayer) {
+    if (!scheduleMutex) {
+        return PrayerStatus::NoSchedule;
+    }
+    xSemaphoreTake(scheduleMutex, portMAX_DELAY);
+    const auto now = time(nullptr);
+    const auto status = activeSchedule.dayCount == 0 ? PrayerStatus::NoSchedule :
+        clockNeedsSync(now) ? PrayerStatus::ClockRequired : PrayerStatus::ScheduleReady;
+    nextPrayer = activeSchedule.nextPrayer(now);
+    xSemaphoreGive(scheduleMutex);
+    return status;
+}
+
+static bool beginTransfer(uint16_t dayCount, uint16_t firstDay, bool legacy) {
+    if (dayCount == 0 || dayCount > MAX_SCHEDULE_DAYS || (!legacy && firstDay == 0)) {
+        return false;
+    }
+    incomingSchedule.firstDay = firstDay;
+    incomingSchedule.dayCount = dayCount;
+    daysReceived = 0;
+    legacyTransfer = legacy;
+    transferStatus = RECEIVING;
+    return true;
+}
+
+static bool addAnnualDay(const uint8_t *packet, size_t size) {
+    if (transferStatus != RECEIVING || legacyTransfer || daysReceived >= incomingSchedule.dayCount ||
+        size != 3 + sizeof(DayTimings) || readU16(packet + 1) != daysReceived) {
+        return false;
+    }
+    DayTimings &day = incomingSchedule.days[daysReceived];
+    memcpy(day.prayers, packet + 3, sizeof(day.prayers));
+    if (!day.isValid()) {
+        return false;
+    }
+    daysReceived++;
+    return true;
+}
+
+static bool addLegacyDay(const uint8_t *packet, size_t size) {
+    if (transferStatus != RECEIVING || !legacyTransfer || daysReceived >= incomingSchedule.dayCount ||
+        size != 15) {
+        return false;
+    }
+    const uint16_t date = calendarDay(packet[3] * 100 + packet[4], packet[2], packet[1]);
+    if (date == 0) {
+        return false;
+    }
+    if (daysReceived == 0) {
+        incomingSchedule.firstDay = date;
+    }
+    if (date != incomingSchedule.firstDay + daysReceived) {
+        return false;
+    }
+    DayTimings &day = incomingSchedule.days[daysReceived];
+    for (int index = FAJR; index < NONE; index++) {
+        const uint8_t hour = packet[5 + 2 * index];
+        const uint8_t minute = packet[6 + 2 * index];
+        if (hour >= 24 || minute >= 60) {
+            return false;
+        }
+        day.setLocalTime(static_cast<PrayerName>(index), hour * 60 + minute);
+    }
+    daysReceived++;
+    return true;
+}
+
+static bool stageLegacyClock(const uint8_t *packet, size_t size) {
+    legacyClock = 0;
+    if (size != 8 || packet[1] >= 24 || packet[2] >= 60 || packet[3] >= 60) {
+        return false;
+    }
+    const uint16_t day = calendarDay(packet[6] * 100 + packet[7], packet[5], packet[4]);
+    if (day == 0) {
+        return false;
+    }
+    legacyClock = uint32_t(day) * 86400 + packet[1] * 3600 + packet[2] * 60 + packet[3];
+    legacyClockMillis = millis();
+    return true;
+}
+
+static void commitTransfer(uint32_t seconds, bool legacy) {
+    const auto clockSeconds = static_cast<time_t>(seconds);
+    const uint32_t clockDay = seconds / 86400;
+    if (transferStatus != RECEIVING || legacyTransfer != legacy ||
+        daysReceived != incomingSchedule.dayCount || seconds < MIN_CLOCK_SECONDS ||
+        int64_t(clockSeconds) != seconds || (legacy && legacyClock == 0) ||
+        incomingSchedule.firstDay > clockDay + 1 ||
+        incomingSchedule.firstDay + uint32_t(incomingSchedule.dayCount) < clockDay) {
+        transferStatus = REJECTED;
+        return;
+    }
+    const size_t size = incomingSchedule.storedSize();
+    if (!storageReady || preferences.putBytes(SCHEDULE_KEY, &incomingSchedule, size) != size) {
+        transferStatus = STORAGE_ERROR;
+        return;
+    }
+
+    xSemaphoreTake(scheduleMutex, portMAX_DELAY);
+    memcpy(&activeSchedule, &incomingSchedule, size);
+    timeval clock{clockSeconds, 0};
+    settimeofday(&clock, nullptr);
+    xSemaphoreGive(scheduleMutex);
+    transferStatus = SAVED;
+    Serial.printf("Saved %u days of prayer timings\n", daysReceived);
+}
 
 class ConnectionCallbacks : public BLEServerCallbacks {
-    void onConnect(BLEServer *pServer) override {
-        Serial.println("Device connected");
-        deviceConnected = true;
-    };
-
-    void onDisconnect(BLEServer *pServer) override {
-        Serial.println("Device disconnected");
-        deviceConnected = false;
+    void onDisconnect(BLEServer *) override {
+        transferStatus = IDLE;
+        legacyClock = 0;
         BLEDevice::startAdvertising();
     }
 };
 
 class OperationCallbacks : public BLECharacteristicCallbacks {
-    void onWrite(BLECharacteristic *pCharacteristic) override {
-        uint8_t *rxValue = pCharacteristic->getData();
-        uint8_t header = rxValue[0];
-        if (header == NUMBER_OF_DAYS_HEADER) {
-            finishedReceiving = false;
-            memset(receivedDays, 0, sizeof(receivedDays));
-        } else if (header == PRAYER_TIMINGS_HEADER) {
-            /*
-            Packet representation:
-            [0] - Header
-            [1] - Day
-            [2] - Month
-            [3] - Year pt 1
-            [4] - Year pt 2
-            [5] - Fajr Hour
-            [6] - Fajr Minute
-            [7] - Dhuhr Hour
-            [8] - Dhuhr Minute
-            [9] - Asr Hour
-            [10] - Asr Minute
-            [11] - Maghrib Hour
-            [12] - Maghrib Minute
-            [13] - Isha Hour
-            [14] - Isha Minute
-            */
-            uint8_t day = rxValue[1] - 1;
-            if (day >= MAX_DAYS) {
-                return;
+    void onRead(BLECharacteristic *characteristic) override {
+        auto status = transferStatus;
+        if (status == IDLE && scheduleMutex) {
+            xSemaphoreTake(scheduleMutex, portMAX_DELAY);
+            if (clockNeedsSync(time(nullptr))) {
+                status = CLOCK_REQUIRED;
             }
-            timings[day].date =
-                    String(rxValue[1]) + "/" + String(rxValue[2]) + "/" + String(rxValue[3]) + String(rxValue[4]);
-            timings[day].fajr.hour = rxValue[5];
-            timings[day].fajr.minute = rxValue[6];
-            timings[day].fajr.name = FAJR;
-            timings[day].dhuhr.hour = rxValue[7];
-            timings[day].dhuhr.minute = rxValue[8];
-            timings[day].dhuhr.name = DHUHR;
-            timings[day].asr.hour = rxValue[9];
-            timings[day].asr.minute = rxValue[10];
-            timings[day].asr.name = ASR;
-            timings[day].maghrib.hour = rxValue[11];
-            timings[day].maghrib.minute = rxValue[12];
-            timings[day].maghrib.name = MAGHRIB;
-            timings[day].isha.hour = rxValue[13];
-            timings[day].isha.minute = rxValue[14];
-            timings[day].isha.name = ISHA;
-            receivedDays[day] = true;
-        } else if (header == END_OF_TIMINGS_HEADER) {
-            finishedReceiving = true;
-        } else if (header == CURRENT_TIME_HEADER) {
-            uint8_t year1 = rxValue[6]; // year first 2 digits
-            uint8_t year2 = rxValue[7]; // year last 2 digits
-            uint16_t year = year1 * 100 + year2;
+            xSemaphoreGive(scheduleMutex);
+        }
+        uint8_t response[] = {0x50, 0x44, 1, status};
+        characteristic->setValue(response, sizeof(response));
+    }
 
-            tm time;
-            time.tm_hour = rxValue[1];
-            time.tm_min = rxValue[2];
-            time.tm_sec = rxValue[3];
-            time.tm_mday = rxValue[4];
-            time.tm_mon = rxValue[5];
-            time.tm_year = year - 1900;
-            time_t t = mktime(&time);
-            struct timeval tv = {t, 0};
-            settimeofday(&tv, nullptr);
+    void onWrite(BLECharacteristic *characteristic) override {
+        const auto value = characteristic->getValue();
+        if (value.empty()) {
+            transferStatus = REJECTED;
+            return;
+        }
 
-            currentDay = rxValue[4];
+        const auto *packet = reinterpret_cast<const uint8_t *>(value.data());
+        const size_t size = value.size();
+        bool accepted = false;
+        switch (packet[0]) {
+            case SCHEDULE_BEGIN:
+                accepted = size == 5 && beginTransfer(readU16(packet + 1), readU16(packet + 3), false);
+                break;
+            case SCHEDULE_DAY:
+                accepted = addAnnualDay(packet, size);
+                break;
+            case SCHEDULE_COMMIT:
+                if (size == 5) {
+                    commitTransfer(readU32(packet + 1), false);
+                    return;
+                }
+                break;
+            case CLOCK_SYNC:
+                if (size == 5 && transferStatus == IDLE && scheduleMutex) {
+                    const uint32_t seconds = readU32(packet + 1);
+                    const auto clockSeconds = static_cast<time_t>(seconds);
+                    if (seconds >= MIN_CLOCK_SECONDS && int64_t(clockSeconds) == seconds) {
+                        xSemaphoreTake(scheduleMutex, portMAX_DELAY);
+                        if (clockNeedsSync(time(nullptr))) {
+                            timeval clock{clockSeconds, 0};
+                            settimeofday(&clock, nullptr);
+                        }
+                        xSemaphoreGive(scheduleMutex);
+                    }
+                }
+                return;
+            case LEGACY_CLOCK:
+                accepted = stageLegacyClock(packet, size);
+                break;
+            case LEGACY_BEGIN:
+                accepted = size == 2 && packet[1] <= 31 && beginTransfer(packet[1], 0, true);
+                break;
+            case LEGACY_DAY:
+                accepted = addLegacyDay(packet, size);
+                break;
+            case LEGACY_COMMIT:
+                if (size == 1) {
+                    commitTransfer(legacyClock + uint32_t(millis() - legacyClockMillis) / 1000, true);
+                    return;
+                }
+                break;
+        }
+        if (!accepted) {
+            transferStatus = REJECTED;
         }
     }
 };
 
-/*=============================================================================
-                                Library Entry Point
-=============================================================================*/
-
-/*=============================================================================
-                                Public Functions
-=============================================================================*/
-
-_Noreturn void modBTETaskProcess(void *pvParameters) {
-    modBTEParams = (modBTEParams_t *) pvParameters;
-    timingsQueue = modBTEParams->timingsQueue;
-    prayerSemaphore = modBTEParams->prayerSemaphore;
-
+_Noreturn void modBTETaskProcess(void *) {
     BLEDevice::init("PrayerDisplayer");
-    BLEServer *pServer = BLEDevice::createServer();
-    BLEService *pService = pServer->createService(SERVICE_UUID);
-    BLECharacteristic *pCharacteristic = pService->createCharacteristic(
-        CHARACTERISTIC_UUID,
-        BLECharacteristic::PROPERTY_READ |
-        BLECharacteristic::PROPERTY_WRITE);
-    pServer->setCallbacks(new ConnectionCallbacks());
-    pCharacteristic->setCallbacks(new OperationCallbacks());
-    pService->start();
+    BLEServer *server = BLEDevice::createServer();
+    BLEService *service = server->createService(SERVICE_UUID);
+    BLECharacteristic *characteristic = service->createCharacteristic(
+        CHARACTERISTIC_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
+    server->setCallbacks(new ConnectionCallbacks());
+    characteristic->setCallbacks(new OperationCallbacks());
+    service->start();
 
-    BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
-    pAdvertising->addServiceUUID(SERVICE_UUID);
-    pAdvertising->setScanResponse(true);
-    pAdvertising->setMinPreferred(0x06); // functions that help with iPhone connections issue
-    pAdvertising->setMinPreferred(0x12);
+    BLEAdvertising *advertising = server->getAdvertising();
+    advertising->addServiceUUID(SERVICE_UUID);
+    advertising->setScanResponse(true);
+    advertising->setMinPreferred(0x06);
+    advertising->setMinPreferred(0x12);
     BLEDevice::startAdvertising();
 
     while (true) {
-        if (finishedReceiving) {
-            for (int day = currentDay - 1; day >= 0 && day < MAX_DAYS && receivedDays[day]; day++) {
-                xQueueSend(timingsQueue, &timings[day], (TickType_t) 5);
-                Serial.printf("Sending %s\n", timings[day].date.c_str());
-            }
-            xQueueSend(timingsQueue, &nullPrayerTimings, portMAX_DELAY);
-
-            finishedReceiving = false;
-            xSemaphoreTake(prayerSemaphore, portMAX_DELAY);
-            Serial.println("Finished sending prayer timings, waiting for next month");
-        }
-        vTaskDelay(1000);
+        vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
-
-/*=============================================================================
-                                Private Functions
-=============================================================================*/

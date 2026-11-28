@@ -118,6 +118,19 @@ bool svcDisplayInit() {
     return true;
 }
 
+void svcDisplayClockRequired() {
+    display.clearDisplay();
+    display.setFont(nullptr);
+    display.setTextSize(1);
+    display.setCursor(25, 20);
+    display.println("Clock needs sync");
+    display.setCursor(7, 32);
+    display.println("Connect to this");
+    display.setCursor(7, 44);
+    display.println("displayer in the app.");
+    display.display();
+}
+
 void svcDisplayNextPrayer(Prayer nextPrayer) {
     display.clearDisplay(); // Clear the display before drawing new content
 
