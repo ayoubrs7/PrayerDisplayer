@@ -19,6 +19,15 @@ Status values are `0x00` idle, `0x01` receiving, `0x02` saved, `0x03` rejected, 
 
 When idle with a saved schedule longer than 31 days and an unset clock, the characteristic reports status `0x05`. Write `[0x73, currentUtcUnixSeconds:u32]` to restore the clock. Read back `0x00` to confirm. This write only sets the clock and requires no flash write.
 
+## Screen-off hours
+
+The app can save a daily screen-off window, including overnight windows. The ESP32 saves the hours in flash and applies them using the phone's local time. Reconnect after a restart to restore the screen clock. Each connection also refreshes the next two timezone offset changes within the upcoming year.
+
+Use characteristic `98cff149-3ba2-4f81-9169-7407b36e5193` on the same service. Read `[status:u8, offMinute:u16, onMinute:u16]`. Status values are 0 for success, 1 for invalid input, and 2 for flash write failure. All fields wider than a byte are little-endian.
+
+- Write `[1, offMinute:u16, onMinute:u16]` to save a window. Minutes range from 0 through 1439. The off time is inclusive and the on time is exclusive. Use two zeroes to disable the window.
+- Write `[2, now:u32, offset:i16, firstChange:u32, firstOffset:i16, secondChange:u32, secondOffset:i16]` to sync the screen clock. Times use UTC Unix seconds and offsets use signed minutes east of UTC. Fill unused transition fields with zeroes.
+
 ## Hardware
 - ESP32 device (esp32dev)
 - Small OLED display

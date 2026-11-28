@@ -118,6 +118,10 @@ bool svcDisplayInit() {
     return true;
 }
 
+void svcDisplaySetPowered(bool powered) {
+    display.ssd1306_command(powered ? SSD1306_DISPLAYON : SSD1306_DISPLAYOFF);
+}
+
 void svcDisplayClockRequired() {
     display.clearDisplay();
     display.setFont(nullptr);

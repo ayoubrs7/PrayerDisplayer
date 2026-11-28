@@ -83,7 +83,12 @@ _Noreturn void modPrayerTaskProcess(void *) {
 
     auto displayedStatus = PrayerStatus::NoSchedule;
     Prayer displayed{0, 0, NONE};
+    bool displayOff = false;
     while (true) {
+        const bool shouldBeOff = modTimingsDisplayShouldBeOff();
+        if (shouldBeOff && !displayOff) {
+            svcDisplaySetPowered(false);
+        }
         Prayer next;
         const auto status = modTimingsGetNextPrayer(next);
         if (status == PrayerStatus::ClockRequired && status != displayedStatus) {
@@ -96,6 +101,10 @@ _Noreturn void modPrayerTaskProcess(void *) {
             displayed = next;
         }
         displayedStatus = status;
+        if (!shouldBeOff && displayOff) {
+            svcDisplaySetPowered(true);
+        }
+        displayOff = shouldBeOff;
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }

@@ -2,6 +2,7 @@
 #include "mod_timings.h"
 #include <BLEDevice.h>
 #include <Preferences.h>
+#include <esp_timer.h>
 #include <sys/time.h>
 
 #if !defined(CONFIG_BT_ENABLED) || !defined(CONFIG_BLUEDROID_ENABLED)
@@ -10,7 +11,9 @@
 
 static constexpr char SERVICE_UUID[] = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
 static constexpr char CHARACTERISTIC_UUID[] = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
+static constexpr char DISPLAY_HOURS_UUID[] = "98cff149-3ba2-4f81-9169-7407b36e5193";
 static constexpr char SCHEDULE_KEY[] = "schedule-v1";
+static constexpr char DISPLAY_HOURS_KEY[] = "display-hours";
 
 enum Packet : uint8_t {
     LEGACY_CLOCK = 0x20,
@@ -35,6 +38,15 @@ static TransferStatus transferStatus;
 static bool legacyTransfer;
 static uint32_t legacyClock;
 static uint32_t legacyClockMillis;
+static uint32_t displayHours;
+
+struct ClockOffset {
+    uint32_t fromSeconds;
+    int16_t minutes;
+};
+
+static ClockOffset displayOffsets[3];
+static int64_t displayClockStarted;
 
 static uint16_t readU16(const uint8_t *bytes) {
     return bytes[0] | (uint16_t(bytes[1]) << 8);
@@ -44,11 +56,31 @@ static uint32_t readU32(const uint8_t *bytes) {
     return readU16(bytes) | (uint32_t(readU16(bytes + 2)) << 16);
 }
 
+static bool validDisplayHours(uint16_t off, uint16_t on) {
+    return (off == 0 && on == 0) || (off < MINUTES_PER_DAY && on < MINUTES_PER_DAY && off != on);
+}
+
+static constexpr bool insideOffWindow(uint16_t minute, uint16_t off, uint16_t on) {
+    return off < on ? minute >= off && minute < on :
+        off > on && (minute >= off || minute < on);
+}
+
+static_assert(insideOffWindow(1320, 1320, 360) && insideOffWindow(0, 1320, 360) &&
+              !insideOffWindow(360, 1320, 360) && !insideOffWindow(1319, 1320, 360),
+              "Overnight windows include the start and exclude the end");
+static_assert(insideOffWindow(720, 600, 800) && !insideOffWindow(800, 600, 800) &&
+              !insideOffWindow(0, 0, 0), "Daytime and disabled windows");
+
 bool modTimingsInit() {
     scheduleMutex = xSemaphoreCreateMutex();
     storageReady = scheduleMutex && preferences.begin("prayer", false);
     if (!storageReady) {
         return false;
+    }
+
+    const uint32_t savedHours = preferences.getUInt(DISPLAY_HOURS_KEY, 0);
+    if (validDisplayHours(uint16_t(savedHours), savedHours >> 16)) {
+        displayHours = savedHours;
     }
 
     const size_t size = preferences.getBytesLength(SCHEDULE_KEY);
@@ -63,6 +95,28 @@ bool modTimingsInit() {
         return false;
     }
     return true;
+}
+
+bool modTimingsDisplayShouldBeOff() {
+    if (!scheduleMutex) {
+        return false;
+    }
+    xSemaphoreTake(scheduleMutex, portMAX_DELAY);
+    bool off = false;
+    if (displayHours != 0 && displayOffsets[0].fromSeconds != 0) {
+        const int64_t now = displayOffsets[0].fromSeconds +
+            (esp_timer_get_time() - displayClockStarted) / 1000000;
+        int16_t offset = displayOffsets[0].minutes;
+        for (const auto &change : displayOffsets) {
+            if (change.fromSeconds != 0 && change.fromSeconds <= now) {
+                offset = change.minutes;
+            }
+        }
+        const auto minute = (now / 60 + offset) % MINUTES_PER_DAY;
+        off = insideOffWindow(minute, uint16_t(displayHours), displayHours >> 16);
+    }
+    xSemaphoreGive(scheduleMutex);
+    return off;
 }
 
 static bool clockNeedsSync(int64_t now) {
@@ -258,6 +312,57 @@ class OperationCallbacks : public BLECharacteristicCallbacks {
     }
 };
 
+class DisplayHoursCallbacks : public BLECharacteristicCallbacks {
+    enum Status : uint8_t { OK, INVALID, FLASH_ERROR };
+    Status status = OK;
+
+    void onRead(BLECharacteristic *characteristic) override {
+        uint8_t response[] = {status, uint8_t(displayHours), uint8_t(displayHours >> 8),
+                              uint8_t(displayHours >> 16), uint8_t(displayHours >> 24)};
+        characteristic->setValue(response, sizeof(response));
+    }
+
+    void onWrite(BLECharacteristic *characteristic) override {
+        const auto value = characteristic->getValue();
+        const auto *packet = reinterpret_cast<const uint8_t *>(value.data());
+        status = INVALID;
+        if (value.size() == 5 && packet[0] == 1) {
+            if (!validDisplayHours(readU16(packet + 1), readU16(packet + 3))) {
+                return;
+            }
+            const uint32_t hours = readU32(packet + 1);
+            if (!storageReady ||
+                (hours != displayHours && preferences.putUInt(DISPLAY_HOURS_KEY, hours) != sizeof(hours))) {
+                status = FLASH_ERROR;
+                return;
+            }
+            xSemaphoreTake(scheduleMutex, portMAX_DELAY);
+            displayHours = hours;
+            xSemaphoreGive(scheduleMutex);
+            status = OK;
+        } else if (value.size() == 19 && packet[0] == 2 && scheduleMutex) {
+            ClockOffset offsets[3];
+            for (size_t i = 0; i < 3; i++) {
+                const auto *field = packet + 1 + 6 * i;
+                offsets[i] = {readU32(field), int16_t(readU16(field + 4))};
+                if (offsets[i].minutes < -840 || offsets[i].minutes > 840 ||
+                    (i == 0 && offsets[i].fromSeconds < MIN_CLOCK_SECONDS) ||
+                    (i > 0 && offsets[i].fromSeconds != 0 &&
+                     (offsets[i - 1].fromSeconds == 0 ||
+                      offsets[i].fromSeconds <= offsets[i - 1].fromSeconds))) {
+                    return;
+                }
+            }
+            xSemaphoreTake(scheduleMutex, portMAX_DELAY);
+            memcpy(displayOffsets, offsets, sizeof(displayOffsets));
+            // Legacy prayer packets can set a local clock, so track this clock independently.
+            displayClockStarted = esp_timer_get_time();
+            xSemaphoreGive(scheduleMutex);
+            status = OK;
+        }
+    }
+};
+
 _Noreturn void modBTETaskProcess(void *) {
     BLEDevice::init("PrayerDisplayer");
     BLEServer *server = BLEDevice::createServer();
@@ -266,6 +371,9 @@ _Noreturn void modBTETaskProcess(void *) {
         CHARACTERISTIC_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
     server->setCallbacks(new ConnectionCallbacks());
     characteristic->setCallbacks(new OperationCallbacks());
+    auto *displayHoursCharacteristic = service->createCharacteristic(
+        DISPLAY_HOURS_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
+    displayHoursCharacteristic->setCallbacks(new DisplayHoursCallbacks());
     service->start();
 
     BLEAdvertising *advertising = server->getAdvertising();
