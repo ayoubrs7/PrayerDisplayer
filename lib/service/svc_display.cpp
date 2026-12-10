@@ -68,23 +68,92 @@ bool svcDisplayInit() {
     if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
         return false;
     }
-
-    display.clearDisplay();
+      display.clearDisplay();
     display.setTextColor(SSD1306_WHITE);
+    
+    // Display title
     display.setFont(&FreeSerif9pt7b);
-    // display.setTextSize(1);
-    display.setCursor(10, 35);
-    display.println("svcDisplayInit");
-    display.display();
-
+    int16_t x1, y1;
+    uint16_t w, h;
+    const char* title = "PrayerDisplayer";
+    display.getTextBounds(title, 0, 0, &x1, &y1, &w, &h);
+    display.setCursor((SCREEN_WIDTH - w) / 2, 15);
+    display.println(title);
+    
+    // Get and display device ID (bytes in reverse order)
+    uint64_t chipId = ESP.getEfuseMac();
+    uint32_t id = (uint32_t)chipId;
+    // Swap the byte order to get a different representation
+    uint32_t swappedId = ((id & 0xFF) << 24) | 
+                        ((id & 0xFF00) << 8) |
+                        ((id & 0xFF0000) >> 8) |
+                        ((id & 0xFF000000) >> 24);
+    char idStr[9]; // 8 characters + null terminator
+    snprintf(idStr, sizeof(idStr), "%08X", swappedId);
+    
+    // Display the instruction message
+    display.setFont(NULL); // Use default font for message
+    display.setTextSize(1);
+    const char* message = "Look for this ID on";
+    display.getTextBounds(message, 0, 0, &x1, &y1, &w, &h);
+    display.setCursor((SCREEN_WIDTH - w) / 2, 32);
+    display.println(message);
+    
+    // Display the second line of the message
+    const char* message2 = "the Prayer App!";
+    display.getTextBounds(message2, 0, 0, &x1, &y1, &w, &h);
+    display.setCursor((SCREEN_WIDTH - w) / 2, 42);
+    display.println(message2);
+    
+    // Display the ID 
+    display.setTextSize(1);
+    display.getTextBounds(idStr, 0, 0, &x1, &y1, &w, &h);
+    display.setCursor((SCREEN_WIDTH - w) / 2, 55);
+    display.println(idStr);
+      display.display();
+    
+    // Longer delay to make sure the ID and message are visible to users
+    delay(3500);
+    
     return true;
+}
+
+void svcDisplaySetPowered(bool powered) {
+    display.ssd1306_command(powered ? SSD1306_DISPLAYON : SSD1306_DISPLAYOFF);
+}
+
+void svcDisplayClockRequired() {
+    display.clearDisplay();
+    display.setFont(nullptr);
+    display.setTextSize(1);
+    display.setCursor(25, 20);
+    display.println("Clock needs sync");
+    display.setCursor(7, 32);
+    display.println("Connect to this");
+    display.setCursor(7, 44);
+    display.println("displayer in the app.");
+    display.display();
 }
 
 void svcDisplayNextPrayer(Prayer nextPrayer) {
     display.clearDisplay(); // Clear the display before drawing new content
 
+    if (nextPrayer.name == NONE) {
+        display.setFont(nullptr);
+        display.setTextSize(1);
+        display.setCursor(10, 20);
+        display.println("No upcoming prayer");
+        display.setCursor(7, 32);
+        display.println("Update prayer times");
+        display.setCursor(10, 44);
+        display.println("in the Prayer App.");
+        display.display();
+        return;
+    }
+
     // Display the header
     display.setTextSize(1);
+    display.setFont(&FreeSerif9pt7b);
     int16_t x1, y1;
     uint16_t w, h;
     display.getTextBounds("Next Prayer:", 0, 0, &x1, &y1, &w, &h);

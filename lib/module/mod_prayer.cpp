@@ -54,10 +54,6 @@ typedef enum {
                             Private Function Prototypes
 =============================================================================*/
 
-static void processPrayerTimings();
-
-static void waitUntilNextPrayer();
-
 static void setCurrentTime(cmd *c);
 
 static void printCurrentTime(cmd *c);
@@ -69,12 +65,6 @@ static bool isTimeValid(tm time);
 /*=============================================================================
                                 Private Variables
 =============================================================================*/
-
-static QueueHandle_t prayerQueue;
-static SemaphoreHandle_t prayerSemaphore;
-static PrayerTimings prayerTimings;
-static Prayer nextPrayer;
-static bool isNextDayPrayer = false;
 
 /*=============================================================================
                                 Private Constants
@@ -88,101 +78,40 @@ static bool isNextDayPrayer = false;
                                 Public Functions
 =============================================================================*/
 
-_Noreturn void modPrayerTaskProcess(void *pvParameters) {
-    auto *modPrayerParams = (modPrayerParams_t *) pvParameters;
-    prayerQueue = modPrayerParams->prayersQueue;
-
+_Noreturn void modPrayerTaskProcess(void *) {
     modPrayerRegisterCommands();
 
+    auto displayedStatus = PrayerStatus::NoSchedule;
+    Prayer displayed{0, 0, NONE};
+    bool displayOff = false;
     while (true) {
-        vTaskDelay(1000);
-        if (xQueueReceive(prayerQueue, &prayerTimings, (TickType_t) 5)) {
-            if (strcmp(prayerTimings.date.c_str(), "0/0/0") == 0) {
-                Serial.println("Finished receiving prayer timings");
-                xSemaphoreGive(prayerSemaphore);
-                continue;
-            }
-            processPrayerTimings();
+        const bool shouldBeOff = modTimingsDisplayShouldBeOff();
+        if (shouldBeOff && !displayOff) {
+            svcDisplaySetPowered(false);
         }
+        Prayer next;
+        const auto status = modTimingsGetNextPrayer(next);
+        if (status == PrayerStatus::ClockRequired && status != displayedStatus) {
+            svcDisplayClockRequired();
+        }
+        if (status == PrayerStatus::ScheduleReady &&
+            (status != displayedStatus || next.name != displayed.name || next.hour != displayed.hour ||
+             next.minute != displayed.minute)) {
+            svcDisplayNextPrayer(next);
+            displayed = next;
+        }
+        displayedStatus = status;
+        if (!shouldBeOff && displayOff) {
+            svcDisplaySetPowered(true);
+        }
+        displayOff = shouldBeOff;
+        vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
 
 /*=============================================================================
                                 Private Functions
 =============================================================================*/
-
-void processPrayerTimings() {
-    // Get the current time
-    tm currentTime;
-    time_t now;
-    time(&now);
-    localtime_r(&now, &currentTime);
-
-    Serial.printf("Processing prayer timings for %s\n", prayerTimings.date.c_str());
-
-    // Get the next prayer
-    if (currentTime.tm_hour < prayerTimings.fajr.hour ||
-        (currentTime.tm_hour == prayerTimings.fajr.hour && currentTime.tm_min < prayerTimings.fajr.minute)) {
-        nextPrayer = prayerTimings.fajr;
-    } else if (currentTime.tm_hour < prayerTimings.dhuhr.hour ||
-               (currentTime.tm_hour == prayerTimings.dhuhr.hour && currentTime.tm_min < prayerTimings.dhuhr.minute)) {
-        nextPrayer = prayerTimings.dhuhr;
-    } else if (currentTime.tm_hour < prayerTimings.asr.hour ||
-               (currentTime.tm_hour == prayerTimings.asr.hour && currentTime.tm_min < prayerTimings.asr.minute)) {
-        nextPrayer = prayerTimings.asr;
-    } else if (currentTime.tm_hour < prayerTimings.maghrib.hour || (currentTime.tm_hour == prayerTimings.maghrib.hour &&
-                                                                    currentTime.tm_min <
-                                                                    prayerTimings.maghrib.minute)) {
-        nextPrayer = prayerTimings.maghrib;
-    } else if (currentTime.tm_hour < prayerTimings.isha.hour ||
-               (currentTime.tm_hour == prayerTimings.isha.hour && currentTime.tm_min < prayerTimings.isha.minute)) {
-        nextPrayer = prayerTimings.isha;
-    } else if (isNextDayPrayer) {
-        nextPrayer = prayerTimings.fajr;
-    } else {
-        Serial.println("No more prayers for today");
-        isNextDayPrayer = true;
-        return;
-    }
-
-    Serial.printf("Next prayer at %02d:%02d\n", nextPrayer.hour, nextPrayer.minute);
-
-    svcDisplayNextPrayer(nextPrayer);
-    waitUntilNextPrayer();
-    processPrayerTimings();
-}
-
-void waitUntilNextPrayer() {
-    // Get the current time
-    tm currentTime;
-    time_t now;
-    time(&now);
-    localtime_r(&now, &currentTime);
-    Serial.printf("Current time is %02d:%02d\n", currentTime.tm_hour, currentTime.tm_min);
-
-    tm nextPrayerTime;
-    localtime_r(&now, &nextPrayerTime);
-    nextPrayerTime.tm_hour = nextPrayer.hour;
-    nextPrayerTime.tm_min = nextPrayer.minute;
-    if (isNextDayPrayer) {
-        nextPrayerTime.tm_mday++;
-        isNextDayPrayer = false;
-    }
-
-    time_t nextPrayerTimestamp = mktime(&nextPrayerTime);
-    time_t currentTimestamp = mktime(&currentTime);
-
-    int delay = difftime(nextPrayerTimestamp, currentTimestamp);
-    Serial.printf("Waiting for %d seconds\n", delay);
-
-    while (delay > 0) {
-        time(&now);
-        localtime_r(&now, &currentTime);
-        currentTimestamp = mktime(&currentTime);
-        delay = difftime(nextPrayerTimestamp, currentTimestamp);
-        vTaskDelay(1000);
-    }
-}
 
 void setCurrentTime(cmd *c) {
     Command cmd(c);
@@ -220,7 +149,7 @@ void printCurrentTime(cmd *c) {
 
 void modPrayerRegisterCommands() {
     SimpleCLI *cli = svcCliGetCli0();
-    svcCliAddCmdHelp("settime", "Set the current time <hour> <minute>");
+    svcCliAddCmdHelp("settime", "Set the current time <day> <hour> <minute>");
     cli->addBoundlessCommand("settime", setCurrentTime);
 
     svcCliAddCmdHelp("gettime", "Get the current time");
